@@ -122,13 +122,61 @@ El comando `tabla` muestra la tabla local de páginas. El comando `ayuda` presen
 | `ayuda` | Mostrar los comandos disponibles. |
 | `salir` | Finalizar la ejecución. |
 
-## 6. Verificación de desconexión y reconexión
+## 6. Aplicación 1: Image Filter Engine (app1)
+
+Esta aplicación procesa imágenes mediante filtros y utiliza la memoria DSM para compartir información entre los nodos.
+
+1. En todos los equipos, configurar `sistema/sistema.conf` con la misma lista de nodos y los mismos parámetros de memoria y puertos descritos en la sección 2. La IP de cada computadora debe aparecer asociada a un ID diferente.
+2. Desde la raíz del proyecto, compilar en cada equipo:
+
+   ```bash
+   make build/app1
+   ```
+
+3. Iniciar la aplicación en cada equipo:
+
+   ```bash
+   ./build/app1 sistema/sistema.conf
+   ```
+
+4. Esperar a que todos los nodos se conecten. La aplicación muestra el número de nodos conectados.
+5. Cuando el nodo 0 solicite el filtro, elegir la opción deseada en la terminal del nodo 0. Los demás nodos reciben esa selección y participan en el procesamiento.
+6. La aplicación mantiene activo el monitor HTTP al terminar el procesamiento. Abrir en el navegador la dirección que muestra la terminal (`http://IP_DEL_NODO:PUERTO`).
+7. Para cerrar cada instancia, escribir `salir` en su terminal y presionar ENTER.
+
+## 7. Aplicación 2: Huffman distribuido (app2)
+
+Esta aplicación comprime un archivo con Huffman en el nodo de origen y utiliza el espacio DSM para compartir los datos necesarios con los nodos receptores, que reconstruyen y verifican el archivo.
+
+1. En todos los equipos, configurar `sistema/sistema.conf` con la misma lista de nodos y los mismos parámetros de memoria y puertos descritos en la sección 2. El archivo de configuración debe ser idéntico en todos los equipos.
+2. Asegurarse de que el archivo de entrada indicado esté disponible en la ruta correspondiente del equipo que ejecutará el nodo 0.
+3. Desde la raíz del proyecto, compilar en cada equipo:
+
+   ```bash
+   make build/huffman_cluster
+   ```
+
+4. Iniciar la aplicación en cada equipo, usando la misma ruta de archivo de entrada:
+
+   ```bash
+   ./build/huffman_cluster sistema/sistema.conf archivo_original.txt
+   ```
+
+   Sustituir `archivo_original.txt` por el nombre o la ruta del archivo que se desea comprimir. El nodo 0, definido por la primera entrada de `nodos=`, actúa como origen; los demás nodos ejecutan la recepción y verificación.
+
+5. Esperar a que finalice la transferencia y la verificación en los nodos receptores. La aplicación muestra las estadísticas de la ejecución.
+6. Al terminar, el monitor HTTP permanece activo para poder consultar el navegador. Abrir la dirección del monitor que corresponda al nodo, usando la IP y el puerto mostrados por la aplicación.
+7. Para cerrar cada instancia, escribir `salir` en su terminal y presionar ENTER.
+
+**Importante:** no cerrar las terminales ni detener los procesos al terminar el cálculo si todavía se desea consultar el monitor en el navegador. Primero revisar la información web y después escribir `salir` en cada nodo.
+
+## 8. Verificación de desconexión y reconexión
 
 Con varios nodos conectados, finalizar uno de ellos mediante `salir`. Luego, desde otro nodo, ejecutar `nodos` para comprobar que se registra su desconexión una vez superado el tiempo de espera de heartbeat.
 
 Volver a iniciar el programa en el equipo detenido y consultar nuevamente `nodos`. El sistema debe intentar registrar el nodo otra vez. Esta prueba verifica la reconexión, pero no implica recuperación de contenido perdido ni de versiones anteriores de páginas.
 
-## 7. Diagnóstico de conexión
+## 9. Diagnóstico de conexión
 
 Si un nodo no aparece conectado:
 
@@ -152,7 +200,7 @@ Si un nodo no aparece conectado:
 
 Una respuesta fallida a `ping` no confirma por sí sola que TCP esté bloqueado; la comprobación del puerto permite distinguir ambos casos.
 
-## 8. Alcance de la demostración técnica
+## 10. Alcance de la demostración técnica
 
 El ejecutable `dsm_nodo` permite comprobar el descubrimiento de nodos, el intercambio de heartbeat, la transferencia explícita de páginas mediante TCP, las invalidaciones y las consultas locales de estado y estadísticas.
 
