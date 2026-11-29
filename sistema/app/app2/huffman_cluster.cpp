@@ -300,10 +300,18 @@ int main(int argc, char **argv)
                     resultado = consumidor(area, conf.pageSize, origen);
                 } else {
                     std::cout << "[Nodo origen] Esperando que los nodos reciban los datos.\n";
-                    std::cout << "[Nodo origen] Presione ENTER cuando hayan terminado.\n";
-                    (void)std::getchar();
                 }
                 mostrar_stats(conf.nodo_id);
+                if (resultado == 0) {
+                    std::cout << "\nEl monitor HTTP sigue activo. Escriba 'salir' y presione ENTER para finalizar.\n";
+                    std::string comando;
+                    while (std::cin >> comando) {
+                        if (comando == "salir") {
+                            break;
+                        }
+                        std::cout << "Comando desconocido. Escriba 'salir' para finalizar.\n";
+                    }
+                }
             }
 
             activo = false;
