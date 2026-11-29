@@ -298,6 +298,10 @@ static int atender_pagina(int fd, const red_mensaje_t *msg, void *ctx)
             p->estado, pagina_id, msg->origen,
             buffer + sizeof(msg_page_data_t), tam);
         if (r != PAGER_OK) {
+            fprintf(stderr, "[DSM] PAGE_REQUEST rechazado: pagina=%u origen=%u resultado_pager=%d estado=%u ocupada=%u\n",
+                    pagina_id, msg->origen, r,
+                    p->estado->tabla_paginas[pagina_id].estado_msi,
+                    p->estado->tabla_paginas[pagina_id].ocupada);
             pthread_mutex_unlock(&p->mutex);
             free(buffer);
             return responder_error(fd, msg, p, PROTOCOL_ERROR_PAGINA_INVALIDA);

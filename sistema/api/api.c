@@ -432,8 +432,13 @@ static int resolver_pagina_por_red(void *contexto, uint32_t pagina_id,
         if (fuente >= DSM_MAX_NODOS || fuente == estado_local.nodo_id) {
             return -1;
         }
-        return puente_pedir_pagina(&puente_local, fuente,
-                                   pagina_id) == PUENTE_OK ? 0 : -1;
+        puente_resultado_t r = puente_pedir_pagina(&puente_local, fuente,
+                                                   pagina_id);
+        if (r != PUENTE_OK) {
+            fprintf(stderr, "[DSM] Fallo PAGE_REQUEST: pagina=%u fuente=%u resultado=%d estado=%d\n",
+                    pagina_id, fuente, r, estado_previo);
+        }
+        return r == PUENTE_OK ? 0 : -1;
     }
     if (estado_previo == DSM_SHARED &&
         pagina->nodo_origen != estado_local.nodo_id) {

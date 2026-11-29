@@ -628,6 +628,14 @@ struct Resumen
 };
 static_assert(sizeof(Resumen) <= 4096, "El resumen debe caber en una pagina");
 
+#define SELECCION_MAGIC 0x53454C31u // "SEL1"
+struct SeleccionApp
+{
+    volatile uint32_t magic;
+    volatile uint32_t filtro;
+};
+static_assert(sizeof(SeleccionApp) <= 4096, "La seleccion debe caber en una pagina");
+
 // ------------------------------------------------------------
 // main
 // ------------------------------------------------------------
@@ -662,23 +670,6 @@ int main(int argc, char **argv)
     error_code ec;
     fs::create_directories(dir_out, ec);
 
-    // ---- menu original (solo si no se pasa --filtro) ----
-    if (op.filtro < 1 || op.filtro > 6)
-    {
-        int choice = 0;
-        cout << "Select Filter :\n1.Grayscale\n2.Gaussian Blur\n3.Sharpen\n4.Sobel Edge Detection\n5.Emboss\n6.Todos\n";
-        if (!(cin >> choice) || choice < 1 || choice > 6)
-        {
-            cout << "Opcion invalida, se usa Gaussian Blur.\n";
-            choice = F_BLUR;
-        }
-        op.filtro = choice;
-    }
-    vector<int> filtros;
-    if (op.filtro == 6)
-        filtros = {F_GRIS, F_BLUR, F_SHARPEN, F_SOBEL, F_EMBOSS};
-    else
-        filtros = {op.filtro};
     int hilos = op.hilos > 0 ? op.hilos : omp_get_max_threads();
 
     // ---- DSM ----
@@ -708,9 +699,6 @@ int main(int argc, char **argv)
     printf("Nodo %u (%s) | rol: %s | %u nodo(s) configurados | pagina %zu B | memoria del nodo %s (%u paginas)\n",
            cfg.nodo_id, cfg.ip_local, soy_coord ? "COORDINADOR" : "TRABAJADOR", N, pageSize,
            mib(cfg.memoriaNodo).c_str(), npag);
-    printf("Filtro: %s | hilos OpenMP: %d | pasadas: %d | llenar: %.0f%% | escala: x%d\n",
-           nombre_filtro(op.filtro), hilos, op.pasadas, op.llenar, op.escala);
-
     // ---- buzon: N paginas, siempre las primeras (paginas 0..N-1) ----
     vector<void *> buzon(N, NULL);
     for (uint32_t i = 0; i < N; i++)
@@ -747,6 +735,24 @@ int main(int argc, char **argv)
         }
     }
 
+    // Pagina DSM para compartir la seleccion del filtro entre los nodos.
+    void *pagina_seleccion = sistema_alloc(pageSize);
+    if (!pagina_seleccion)
+    {
+        fputs("No se pudo reservar la pagina DSM de seleccion.\n", stderr);
+        sistema_finalize();
+        return 1;
+    }
+    if (soy_coord)
+        memset(pagina_seleccion, 0, pageSize);
+    if (!soy_coord && sistema_region_remota(pagina_seleccion, id_coord) != OK)
+    {
+        fprintf(stderr, "No se pudo asociar la seleccion al nodo %u\n", id_coord);
+        sistema_free(pagina_seleccion);
+        sistema_finalize();
+        return 1;
+    }
+
     if (sistema_red_iniciar() != OK)
     {
         fprintf(stderr, "Error abriendo puertos TCP en %s\n", cfg.ip_local);
@@ -764,6 +770,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    printf("Monitor HTTP: http://%s:%u\n", cfg.ip_local, (unsigned)(cfg.puertoBase + 5));
+
     // ---- esperar a que se unan todos los nodos ----
     if (N > 1)
     {
@@ -775,7 +783,50 @@ int main(int argc, char **argv)
                nodos_conectados(cfg) < (int)N ? "  (se continua con los disponibles)" : "");
     }
 
-    reporte_memoria("estado inicial (solo buzon reservado)", cfg, npag);
+    // ---- seleccionar filtro y compartirlo mediante DSM ----
+    g_fase = FASE_ESPERA;
+    if (soy_coord)
+    {
+        if (op.filtro < 1 || op.filtro > 6)
+        {
+            int choice = 0;
+            cout << "\nSelect Filter :\n1.Grayscale\n2.Gaussian Blur\n3.Sharpen\n4.Sobel Edge Detection\n5.Emboss\n6.Todos\n";
+            if (!(cin >> choice) || choice < 1 || choice > 6)
+            {
+                cout << "Opcion invalida, se usa Gaussian Blur.\n";
+                choice = F_BLUR;
+            }
+            op.filtro = choice;
+        }
+        SeleccionApp *seleccion = (SeleccionApp *)pagina_seleccion;
+        seleccion->filtro = (uint32_t)op.filtro;
+        seleccion->magic = SELECCION_MAGIC;
+        printf("[DSM] Filtro %s publicado para los nodos.\n", nombre_filtro(op.filtro));
+    }
+    else
+    {
+        printf("[DSM] Esperando la seleccion del filtro desde el nodo %u...\n", id_coord);
+        SeleccionApp *seleccion = (SeleccionApp *)pagina_seleccion;
+        while (g_continuar && seleccion->magic != SELECCION_MAGIC)
+            dormir_ms(100);
+        if (!g_continuar)
+        {
+            sistema_free(pagina_seleccion);
+            sistema_finalize();
+            return 1;
+        }
+        op.filtro = (int)seleccion->filtro;
+        printf("[DSM] Filtro recibido: %s\n", nombre_filtro(op.filtro));
+    }
+    vector<int> filtros;
+    if (op.filtro == 6)
+        filtros = {F_GRIS, F_BLUR, F_SHARPEN, F_SOBEL, F_EMBOSS};
+    else
+        filtros = {op.filtro};
+    printf("Filtro: %s | hilos OpenMP: %d | pasadas: %d | llenar: %.0f%% | escala: x%d\n",
+           nombre_filtro(op.filtro), hilos, op.pasadas, op.llenar, op.escala);
+
+    reporte_memoria("estado inicial (buzones y seleccion reservados)", cfg, npag);
 
     // ================= FASE 1: CARGA EN DSM =================
     g_fase = FASE_CARGA;
@@ -787,7 +838,7 @@ int main(int argc, char **argv)
 
     auto redondear = [&](size_t b) { return (b + pageSize - 1) / pageSize * pageSize; };
     const uint64_t presupuesto = (uint64_t)(cfg.memoriaNodo * (op.llenar / 100.0));
-    uint64_t usado = (uint64_t)N * pageSize;
+    uint64_t usado = (uint64_t)(N + 1) * pageSize;
     long max_local = 0; // 0 = sin tope
     if (op.imagenes > 0)
         max_local = op.imagenes > (long)miIdx ? (op.imagenes - miIdx + N - 1) / N : 0;
@@ -1073,11 +1124,10 @@ int main(int argc, char **argv)
         reporte_memoria("final (coordinador)", cfg, npag);
         printf("Tabla de paginas completa: use sistema_print_page_table() o el cliente 'tabla' del nodo.\n");
     }
-    g_fase = FASE_ESPERA;
-    printf("\n[ESPERA] El monitor HTTP sigue activo.\n");
-    printf("Abre el navegador para consultar el estado del nodo.\n");
-    printf("Escribe 'salir' y presiona ENTER para finalizar.\n");
 
+    // ---- mantener el monitor HTTP activo hasta que el usuario salga ----
+    g_fase = FASE_ESPERA;
+    printf("\nEl monitor HTTP sigue activo. Escribe 'salir' y presiona ENTER para finalizar.\n");
     string comando;
     while (g_continuar)
     {
@@ -1100,6 +1150,7 @@ int main(int argc, char **argv)
         sistema_free(im.in);
         sistema_free(im.out);
     }
+    sistema_free(pagina_seleccion);
     printf("\nLiberadas %zu imagenes de la DSM. Deteniendo nodo...\n", imgs.size());
     if (sistema_finalize() != OK)
     {
