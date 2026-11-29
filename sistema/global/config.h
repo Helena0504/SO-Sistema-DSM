@@ -58,8 +58,15 @@ typedef struct {
 
 } config_t;
 
-int config_cargar(const char *ruta, config_t *config);
+#ifdef __cplusplus
+extern "C" {
+#endif
 
+int config_cargar(const char *ruta, config_t *config);
 void config_default(config_t *config);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

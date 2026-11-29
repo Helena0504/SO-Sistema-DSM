@@ -1,3 +1,0 @@
-make build/app1
-
-./build/app1 sistema/sistema.conf --filtro 6 --llenar 90 --pasadas 3

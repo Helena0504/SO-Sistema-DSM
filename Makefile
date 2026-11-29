@@ -18,6 +18,7 @@ PRUEBAS = test_global test_asig test_asig_memoria test_nodos \
 BINARIOS = $(addprefix build/,$(PRUEBAS))
 
 HTTP = sistema/app/demo_cluster/http.c
+HTTP_OBJ = build/obj/$(HTTP:.c=.o)
 
 .PHONY: all test test-integracion test-red test-msi-escala demo cluster clean
 
@@ -129,14 +130,14 @@ cluster: build/dsm_nodo
 # ---- app1: Image Filter Engine sobre DSM (C++ + OpenMP) ----
 # Los modulos del DSM (C) se compilan con gcc y se enlazan con g++.
 APP1_DIR = sistema/app/app1
-APP1_OBJS = $(patsubst %.c,build/obj/%.o,$(API) $(MODULOS))
+APP1_OBJS = $(patsubst %.c,build/obj/%.o,$(API) $(MODULOS) $(HTTP))
  
 build/obj/%.o: %.c | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
  
 build/app1: $(APP1_DIR)/src/main.cpp $(APP1_OBJS) | build
-	g++ -std=c++17 -O2 -Wall -Wextra -pthread -fopenmp $^ -o $@
+	g++ -std=c++17 -O2 -Wall -Wextra -pthread -fopenmp -Isistema/app/demo_cluster $^ -o $@
  
 app1: build/app1
 	./build/app1 sistema/sistema.conf

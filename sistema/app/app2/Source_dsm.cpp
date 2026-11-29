@@ -670,13 +670,8 @@ void decompress(string _filePath, int _bufferSize = 1)//, string _codesFilePath
 	delete huffmanTree;
 }
 
-int main(int argc, char* argv[])
+extern "C" int huffman_run(int argc, char* argv[])
 {
-    SesionDsm dsm("sistema/sistema.conf");
-    if (!dsm.iniciada()) {
-        cerr << "No se pudo iniciar el DSM; revise sistema/sistema.conf" << endl;
-        return 1;
-    }
 	if (argc != 3 && argc != 5)
 	{
 		cout << "Error in arguments! " << endl;

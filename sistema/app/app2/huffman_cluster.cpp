@@ -16,7 +16,9 @@ extern "C" {
 #include <thread>
 #include <vector>
 
-int huffman_run(int argc, char *argv[]); // Funciones de la aplicacion original adaptada
+#include "../demo_cluster/http.h"
+
+extern "C" int huffman_run(int argc, char *argv[]); // Funciones de la aplicacion original adaptada
 
 namespace {
 constexpr uint32_t kPages = 128;    // Medio MiB para transferir una muestra
@@ -276,24 +278,40 @@ int main(int argc, char **argv)
     } else {
         resultado = productor(area, conf.pageSize, argv[2]);
     }
-    if (resultado == 0) {
+        if (resultado == 0) {
         if (sistema_red_iniciar() != OK) {
             std::cerr << "No se pudo abrir la comunicacion TCP. ¿Ya hay otro dsm_nodo en ejecucion?\n";
             resultado = 1;
         } else {
             std::thread mantenimiento(mantener_cluster, conf);
-            std::cout << "[DSM] Nodo " << conf.nodo_id << " en " << conf.ip_local
-                      << " (origen " << origen << ").\n";
-            if (conf.nodo_id != origen) {
-                resultado = consumidor(area, conf.pageSize, origen);
+            bool monitor_iniciado = false;
+
+            if (http_iniciar(&conf) != 0) {
+                std::cerr << "No se pudo iniciar el monitor HTTP.\n";
+                resultado = 1;
             } else {
-                std::cout << "[Nodo origen] Esperando que los nodos reciban los datos.\n";
-                std::cout << "[Nodo origen] Presione ENTER cuando hayan terminado.\n";
-                (void)std::getchar();
+                monitor_iniciado = true;
             }
-            mostrar_stats(conf.nodo_id);
+
+            if (resultado == 0) {
+                std::cout << "[DSM] Nodo " << conf.nodo_id << " en " << conf.ip_local
+                          << " (origen " << origen << ").\n";
+                if (conf.nodo_id != origen) {
+                    resultado = consumidor(area, conf.pageSize, origen);
+                } else {
+                    std::cout << "[Nodo origen] Esperando que los nodos reciban los datos.\n";
+                    std::cout << "[Nodo origen] Presione ENTER cuando hayan terminado.\n";
+                    (void)std::getchar();
+                }
+                mostrar_stats(conf.nodo_id);
+            }
+
             activo = false;
             mantenimiento.join();
+
+            if (monitor_iniciado) {
+                http_detener();
+            }
         }
     }
     (void)sistema_finalize();

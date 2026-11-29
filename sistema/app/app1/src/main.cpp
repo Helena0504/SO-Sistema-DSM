@@ -34,6 +34,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../demo_cluster/http.h"
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "../include/stb_image.h"
 
@@ -755,6 +757,13 @@ int main(int argc, char **argv)
     pthread_create(&th_cluster, NULL, hilo_cluster, &cfg);
     pthread_create(&th_monitor, NULL, hilo_monitor, NULL);
 
+    if (http_iniciar(&cfg) != 0)
+    {
+        fputs("No se pudo iniciar el monitor HTTP.\n", stderr);
+        sistema_finalize();
+        return 1;
+    }
+
     // ---- esperar a que se unan todos los nodos ----
     if (N > 1)
     {
@@ -1064,6 +1073,20 @@ int main(int argc, char **argv)
         reporte_memoria("final (coordinador)", cfg, npag);
         printf("Tabla de paginas completa: use sistema_print_page_table() o el cliente 'tabla' del nodo.\n");
     }
+    g_fase = FASE_ESPERA;
+    printf("\n[ESPERA] El monitor HTTP sigue activo.\n");
+    printf("Abre el navegador para consultar el estado del nodo.\n");
+    printf("Escribe 'salir' y presiona ENTER para finalizar.\n");
+
+    string comando;
+    while (g_continuar)
+    {
+        if (!(cin >> comando))
+            break;
+        if (comando == "salir")
+            break;
+        printf("Comando desconocido. Escribe 'salir' para finalizar.\n");
+    }
 
     // ---- limpieza ----
     g_fase = FASE_INICIO;
@@ -1071,6 +1094,7 @@ int main(int argc, char **argv)
     g_cluster_activo = false;
     pthread_join(th_monitor, NULL);
     pthread_join(th_cluster, NULL);
+    http_detener();
     for (auto &im : imgs)
     {
         sistema_free(im.in);
