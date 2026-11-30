@@ -121,16 +121,16 @@ static void dormir_ms(long ms)
 struct Opciones
 {
     string conf;
-    int filtro = 0;      // 1..5 un filtro, 6 todos, 0 = preguntar
-    long imagenes = 0;   // total en el cluster; 0 = llenar la memoria
-    int escala = 1;      // agranda cada imagen (vecino mas cercano)
-    double llenar = 70;  // % de memoriaNodo a ocupar
-    int pasadas = 1;     // repite el lote completo
-    int hilos = 0;       // 0 = omp_get_max_threads()
-    string dir;          // carpeta de app1
-    bool guardarTodas = false;
-    bool serial = true;  // medir serial vs paralelo
-    int esperar = 60;    // segundos esperando que se unan los nodos
+    int filtro = 0;
+    long imagenes = 500;
+    int escala = 1;
+    double llenar = 70;
+    int pasadas = 2;
+    int hilos = 0;
+    string dir;
+    bool guardarTodas = true;
+    bool serial = true;
+    int esperar = 60;
 };
 
 static void uso(const char *prog)
@@ -614,10 +614,13 @@ static bool nodo_vivo(uint32_t id)
 // ------------------------------------------------------------
 
 #define RESUMEN_MAGIC 0x41505031u // "APP1"
+#define MUESTRA_DSM_BYTES (64u * 1024u)
 
 struct Resumen
 {
     uint32_t magic, nodo, imagenes, pasadas, hilos, filtro;
+    uint32_t muestra_bytes;
+    uint64_t muestra_imagen, muestra_checksum;
     uint64_t pixeles;
     uint64_t dsm_total, dsm_usada;
     uint64_t pag_total, pag_libres, pag_m, pag_s, pag_i;
@@ -627,6 +630,7 @@ struct Resumen
     char ip[46];
 };
 static_assert(sizeof(Resumen) <= 4096, "El resumen debe caber en una pagina");
+
 
 #define SELECCION_MAGIC 0x53454C31u // "SEL1"
 struct SeleccionApp
@@ -753,6 +757,39 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    // Regiones DSM para compartir muestras de imagen entre nodos.
+    // Todos reservan N regiones en el mismo orden para conservar los IDs.
+    vector<void *> resultados_dsm(N, NULL);
+    for (uint32_t i = 0; i < N; i++)
+    {
+        resultados_dsm[i] = sistema_alloc(MUESTRA_DSM_BYTES);
+        if (!resultados_dsm[i])
+        {
+            fprintf(stderr, "No se pudo reservar la region DSM de resultados %u.\n", i);
+            for (uint32_t j = 0; j < i; j++)
+                sistema_free(resultados_dsm[j]);
+            sistema_free(pagina_seleccion);
+            sistema_finalize();
+            return 1;
+        }
+    }
+    // El coordinador asocia cada region con el nodo que la publicara.
+    if (soy_coord)
+    {
+        for (uint32_t i = 0; i < N; i++)
+        {
+            if (i == miIdx)
+                continue;
+            if (sistema_region_remota(resultados_dsm[i], cfg.nodos[i].id) != OK)
+            {
+                fprintf(stderr, "No se pudo preparar la region de resultados del nodo %u.\n",
+                        cfg.nodos[i].id);
+                sistema_finalize();
+                return 1;
+            }
+        }
+    }
+
     if (sistema_red_iniciar() != OK)
     {
         fprintf(stderr, "Error abriendo puertos TCP en %s\n", cfg.ip_local);
@@ -838,7 +875,8 @@ int main(int argc, char **argv)
 
     auto redondear = [&](size_t b) { return (b + pageSize - 1) / pageSize * pageSize; };
     const uint64_t presupuesto = (uint64_t)(cfg.memoriaNodo * (op.llenar / 100.0));
-    uint64_t usado = (uint64_t)(N + 1) * pageSize;
+    uint64_t usado = (uint64_t)(N + 1) * pageSize +
+                 (uint64_t)N * ((MUESTRA_DSM_BYTES + pageSize - 1) / pageSize * pageSize);
     long max_local = 0; // 0 = sin tope
     if (op.imagenes > 0)
         max_local = op.imagenes > (long)miIdx ? (op.imagenes - miIdx + N - 1) / N : 0;
@@ -970,6 +1008,23 @@ int main(int argc, char **argv)
     reporte_memoria("despues de procesar", cfg, npag);
 
     // ================= FASE 3: RESULTADOS ENTRE NODOS =================
+
+    // Publicar una muestra de la primera imagen procesada en DSM.
+    uint32_t muestra_bytes = 0;
+    uint64_t muestra_checksum = 0;
+    uint64_t muestra_imagen = 0;
+    if (!imgs.empty())
+    {
+        muestra_bytes = (uint32_t)min((size_t)MUESTRA_DSM_BYTES, imgs[0].bytes);
+        muestra_imagen = imgs[0].id_global;
+        memset(resultados_dsm[miIdx], 0, MUESTRA_DSM_BYTES);
+        memcpy(resultados_dsm[miIdx], imgs[0].out, muestra_bytes);
+        muestra_checksum = fnv1a((unsigned char *)resultados_dsm[miIdx], muestra_bytes);
+        printf("\n[DSM] Nodo %u publico %u bytes de la imagen %llu. Checksum: %016llx\n",
+            cfg.nodo_id, muestra_bytes, (unsigned long long)muestra_imagen,
+            (unsigned long long)muestra_checksum);
+    }
+
     // Resumen local.
     Resumen mi;
     memset(&mi, 0, sizeof(mi));
@@ -983,6 +1038,9 @@ int main(int argc, char **argv)
         mi.pasadas = (uint32_t)op.pasadas;
         mi.hilos = (uint32_t)hilos;
         mi.filtro = (uint32_t)op.filtro;
+        mi.muestra_bytes = muestra_bytes;
+        mi.muestra_imagen = muestra_imagen;
+        mi.muestra_checksum = muestra_checksum;
         mi.pixeles = pix_procesados;
         mi.dsm_total = s.mem_total;
         mi.dsm_usada = s.mem_usada;
@@ -1072,6 +1130,35 @@ int main(int argc, char **argv)
             if (!ok[i])
                 printf("[BUZON] No se obtuvo el resultado del nodo %u.\n", cfg.nodos[i].id);
         }
+
+        // ---- recuperar muestras de imagen mediante DSM ----
+        printf("\n================ INTERCAMBIO DSM =================\n");
+        for (uint32_t i = 0; i < N; i++)
+        {
+            if (!ok[i])
+                continue;
+            const Resumen &r = todos[i];
+            if (i == miIdx)
+            {
+                printf("Nodo %u: resultado local | %u bytes\n", r.nodo, r.muestra_bytes);
+                continue;
+            }
+            if (r.muestra_bytes == 0 || r.muestra_bytes > MUESTRA_DSM_BYTES)
+            {
+                printf("Nodo %u: muestra invalida.\n", r.nodo);
+                continue;
+            }
+            vector<unsigned char> muestra(r.muestra_bytes);
+            // Esta lectura activa la recuperacion automatica de paginas remotas.
+            memcpy(muestra.data(), resultados_dsm[i], r.muestra_bytes);
+            uint64_t checksum_recibido = fnv1a(muestra.data(), muestra.size());
+            printf("Nodo %u: resultado remoto recuperado\n", r.nodo);
+            printf("  Imagen: %llu\n", (unsigned long long)r.muestra_imagen);
+            printf("  Datos recuperados: %u bytes\n", r.muestra_bytes);
+            printf("  Checksum: %s\n",
+                   checksum_recibido == r.muestra_checksum ? "CORRECTO" : "ERROR");
+        }
+        printf("===================================================\n");
 
         // ---- reporte global ----
         printf("\n================ REPORTE GLOBAL DEL CLUSTER ================\n");
