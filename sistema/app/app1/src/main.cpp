@@ -125,7 +125,7 @@ struct Opciones
     long imagenes = 500;
     int escala = 1;
     double llenar = 70;
-    int pasadas = 2;
+    int pasadas = 3;
     int hilos = 0;
     string dir;
     bool guardarTodas = true;

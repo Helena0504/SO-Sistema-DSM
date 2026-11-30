@@ -178,9 +178,8 @@ static void responder(int cliente)
         agregar(html, HTTP_BUFFER, &usados, "</table>");
         if (cantidad > mostrar)
             agregar(html, HTTP_BUFFER, &usados,
-                   "<p class=\"info\">Mostrando %zu de %zu paginas; "
-                   "use 'tabla %u' en la terminal para verlas todas.</p>",
-                   mostrar, cantidad, id);
+                   "<p class=\"info\">Mostrando %zu de %zu paginas; ",
+                   mostrar, cantidad);
         free(paginas);
     }
     agregar(html, HTTP_BUFFER, &usados,
