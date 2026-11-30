@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <time.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -265,6 +266,28 @@ static int atender_heartbeat(int fd, const red_mensaje_t *msg, void *ctx)
     return 1;
 }
 
+/* Se conserva el mutex durante la concesion MSI. Las peticiones que
+   encuentren el puente ocupado reciben una respuesta inmediata y reintentan
+   desde el cliente, sin esperar en la cola del mutex con un socket abierto. */
+#define PUENTE_REINTENTOS_PAGINA 200u
+#define PUENTE_REINTENTOS_CONEXION 3u
+
+static void pausa_pagina(uint32_t nodo)
+{
+    /* Desfasar los reintentos de los nodos para reducir la contencion. */
+    struct timespec t = { .tv_sec = 0,
+        .tv_nsec = (long)(20u + (nodo % 16u) * 5u) * 1000000L };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) { }
+}
+
+static void log_red_pagina(const puente_t *p, uint32_t nodo, uint32_t pagina,
+                           const char *etapa, red_resultado_t r)
+{
+    fprintf(stderr, "[DSM] nodo=%u remoto=%u pagina=%u etapa=%s red=%d (%s)\n",
+            p->estado->nodo_id, nodo, pagina, etapa, (int)r,
+            red_resultado_texto(r));
+}
+
 /* El servidor ya mantiene p->mutex al conceder escritura exclusiva. */
 static puente_resultado_t invalidar_copia_bloqueada(puente_t *p,
                                                  uint32_t destino,
@@ -293,7 +316,13 @@ static int atender_pagina(int fd, const red_mensaje_t *msg, void *ctx)
             return responder_error(fd, msg, p, PROTOCOL_ERROR_SIN_ESPACIO);
         }
 
-        pthread_mutex_lock(&p->mutex);
+        int bloqueo = escritura ? pthread_mutex_lock(&p->mutex)
+                                : pthread_mutex_trylock(&p->mutex);
+        if (bloqueo != 0) {
+            free(buffer);
+            return responder_error(fd, msg, p, bloqueo == EBUSY
+                ? PROTOCOL_ERROR_OCUPADO : PROTOCOL_ERROR_INTERNO);
+        }
         pager_resultado_t r = pager_preparar_envio(
             p->estado, pagina_id, msg->origen,
             buffer + sizeof(msg_page_data_t), tam);
@@ -356,6 +385,7 @@ static int atender_pagina(int fd, const red_mensaje_t *msg, void *ctx)
             buffer, (uint32_t)(sizeof(encabezado) + tam));
         free(buffer);
         if (envio != RED_OK) {
+            log_red_pagina(p, msg->origen, pagina_id, "enviar PAGE_DATA", envio);
             pthread_mutex_unlock(&p->mutex);
             return 1;
         }
@@ -373,6 +403,11 @@ static int atender_pagina(int fd, const red_mensaje_t *msg, void *ctx)
             stats_registrar(STATS_PAGINA_ENVIADA);
             stats_sumar(STATS_BYTES_ENVIADOS, tam);
         } else {
+            if (lectura != RED_OK)
+                log_red_pagina(p, msg->origen, pagina_id, "recibir ACK", lectura);
+            else
+                fprintf(stderr, "[DSM] ACK invalido o copia no confirmada: nodo=%u remoto=%u pagina=%u\n",
+                        p->estado->nodo_id, msg->origen, pagina_id);
             responder_error(fd, msg, p, PROTOCOL_ERROR_INTERNO);
         }
         if (lectura == RED_OK) {
@@ -702,6 +737,9 @@ puente_resultado_t puente_enviar_heartbeat(puente_t *p, uint32_t destino)
     return PUENTE_OK;
 }
 
+/* Solo se reintenta si no se envio ninguna solicitud o si el servidor
+   confirma que estaba ocupado antes de tocar el estado MSI. No se repite
+   una concesion cuya confirmacion se haya perdido. */
 static puente_resultado_t solicitar_pagina(puente_t *p, uint32_t origen,
                                       uint32_t pagina_id, uint8_t acceso)
 {
@@ -713,26 +751,63 @@ static puente_resultado_t solicitar_pagina(puente_t *p, uint32_t origen,
             (acceso == PROTOCOL_ACCESO_ESCRITURA ? DSM_SHARED : DSM_INVALID)) {
         return PUENTE_ERROR_PAGINA;
     }
-    int fd;
-    if (red_conectar(nodo.ip, nodo.puerto_pages, RED_TIMEOUT_LE_MS, &fd) != RED_OK) {
-        stats_registrar(STATS_ERROR_RED);
-        return PUENTE_ERROR_RED;
-    }
     msg_page_request_t req = {0};
     req.pagina = htobe32(pagina_id);
     req.acceso = acceso;
-    uint32_t solicitud_id = 1; /* Una solicitud por conexion en esta version. */
-    red_resultado_t r = red_enviar_mensaje(fd, PAGE_REQUEST,
-                        (uint16_t)p->estado->nodo_id, (uint16_t)origen,
-                        solicitud_id, &req, sizeof(req));
-    red_mensaje_t respuesta;
-    if (r == RED_OK) {
-        r = red_recibir_mensaje(fd, &respuesta, RED_TIMEOUT_LE_MS,
-                               PROTOCOL_MAX_MENSAJE);
-    }
-    puente_resultado_t resultado = PUENTE_ERROR_RED;
-    if (r == RED_OK) {
-        resultado = PUENTE_ERROR_RESPUESTA;
+    const uint32_t solicitud_id = 1; /* Una solicitud por conexion. */
+    unsigned fallos_conexion = 0;
+    for (unsigned intento = 0; intento < PUENTE_REINTENTOS_PAGINA; ++intento) {
+        int fd = -1;
+        red_resultado_t r = red_conectar(nodo.ip, nodo.puerto_pages,
+                                        RED_TIMEOUT_LE_MS, &fd);
+        if (r != RED_OK) {
+            log_red_pagina(p, origen, pagina_id, "conectar", r);
+            stats_registrar(STATS_ERROR_RED);
+            if (++fallos_conexion >= PUENTE_REINTENTOS_CONEXION ||
+                (r != RED_ERROR_CONEXION && r != RED_ERROR_TIMEOUT &&
+                 r != RED_ERROR_SOCKET)) return PUENTE_ERROR_RED;
+            pausa_pagina(p->estado->nodo_id);
+            continue;
+        }
+        fallos_conexion = 0;
+        r = red_enviar_mensaje(fd, PAGE_REQUEST,
+                            (uint16_t)p->estado->nodo_id, (uint16_t)origen,
+                            solicitud_id, &req, sizeof(req));
+        const char *etapa = "enviar PAGE_REQUEST";
+        red_mensaje_t respuesta;
+        if (r == RED_OK) {
+            etapa = "recibir PAGE_DATA";
+            r = red_recibir_mensaje(fd, &respuesta, RED_TIMEOUT_LE_MS,
+                                   PROTOCOL_MAX_MENSAJE);
+        }
+        if (r != RED_OK) {
+            log_red_pagina(p, origen, pagina_id, etapa, r);
+            stats_registrar(STATS_ERROR_RED);
+            close(fd);
+            return PUENTE_ERROR_RED;
+        }
+        if (respuesta_valida(&respuesta, ERROR, origen, p->estado->nodo_id) &&
+            respuesta.id_solicitud == solicitud_id &&
+            respuesta.longitud == sizeof(msg_error_t)) {
+            msg_error_t error;
+            memcpy(&error, respuesta.mensaje, sizeof(error));
+            uint32_t codigo = be32toh(error.codigo);
+            red_mensaje_liberar(&respuesta);
+            close(fd);
+            /* OCUPADO en lectura significa que aun no se concedio la pagina.
+               En escritura tambien puede indicar invalidacion incompleta:
+               no se reintenta automaticamente esa operacion. */
+            if (codigo == PROTOCOL_ERROR_OCUPADO &&
+                acceso == PROTOCOL_ACCESO_LECTURA) {
+                pausa_pagina(p->estado->nodo_id);
+                continue;
+            }
+            fprintf(stderr, "[DSM] PAGE_REQUEST rechazado por nodo %u: pagina=%u codigo=%u\n",
+                    origen, pagina_id, codigo);
+            return codigo == PROTOCOL_ERROR_OCUPADO ? PUENTE_ERROR_OCUPADO
+                                                   : PUENTE_ERROR_RESPUESTA;
+        }
+        puente_resultado_t resultado = PUENTE_ERROR_RESPUESTA;
         size_t tam = p->estado->tamano_pagina;
         if (respuesta_valida(&respuesta, PAGE_DATA, origen,
                              p->estado->nodo_id) &&
@@ -753,11 +828,13 @@ static puente_resultado_t solicitar_pagina(puente_t *p, uint32_t origen,
                         be32toh(meta.version));
                 pthread_mutex_unlock(&p->mutex);
                 if (pr == PAGER_OK) {
+                    etapa = "enviar ACK";
                     r = red_enviar_mensaje(fd, RECIBIDO,
                             (uint16_t)p->estado->nodo_id, (uint16_t)origen,
                             solicitud_id, NULL, 0);
                     if (r == RED_OK) {
                         red_mensaje_t final;
+                        etapa = "recibir ACK final";
                         r = red_recibir_mensaje(fd, &final, RED_TIMEOUT_LE_MS,
                                                sizeof(msg_error_t));
                         if (r == RED_OK) {
@@ -778,17 +855,26 @@ static puente_resultado_t solicitar_pagina(puente_t *p, uint32_t origen,
                         stats_sumar(STATS_BYTES_RECIBIDOS, tam);
                     }
                 } else {
+                    fprintf(stderr, "[DSM] No se pudo instalar pagina=%u desde=%u resultado_pager=%d\n",
+                            pagina_id, origen, (int)pr);
                     resultado = PUENTE_ERROR_PAGINA;
                 }
             }
         }
+        if (resultado == PUENTE_ERROR_RESPUESTA)
+            fprintf(stderr, "[DSM] Respuesta de pagina invalida: pagina=%u remoto=%u tipo=%u\n",
+                    pagina_id, origen, (unsigned)respuesta.tipo);
         red_mensaje_liberar(&respuesta);
+        close(fd);
+        if (resultado == PUENTE_ERROR_RED) {
+            log_red_pagina(p, origen, pagina_id, etapa, r);
+            stats_registrar(STATS_ERROR_RED);
+        }
+        return resultado;
     }
-    close(fd);
-    if (resultado == PUENTE_ERROR_RED) {
-        stats_registrar(STATS_ERROR_RED);
-    }
-    return resultado;
+    fprintf(stderr, "[DSM] Agotados los reintentos: pagina=%u remoto=%u\n",
+            pagina_id, origen);
+    return PUENTE_ERROR_OCUPADO;
 }
 
 puente_resultado_t puente_pedir_pagina(puente_t *p, uint32_t origen,
